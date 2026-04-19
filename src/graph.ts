@@ -1,15 +1,14 @@
-/**
+﻿/**
  * graph-email-processor
  *
- * Pipeline: parseEmail → classifyPriority → extractActionItems → [draftReply?] → routeToConnector
+ * Pipeline: parseEmail â†’ classifyPriority â†’ extractActionItems â†’ [draftReply?] â†’ routeToConnector
  *
  * Input:  EmailProcessorInput  (emailPayload, clientId, replyDraftEnabled)
  * Output: EmailProcessorOutput (priority, actionItems[], draftReply?, routing, actionsTaken[])
  *
  * draftReply node is conditional: only runs if replyDraftEnabled && priority >= 'high' && emailClass === 'original'
  *
- * TODO: implement nodes under src/nodes/ per PRD.md
- * TODO: implement src/stream.ts for SSE streaming mode
+ * Implementation tracked in GitHub issues -- see repo Issues tab.
  */
 
 import { StateGraph, START, END, MemorySaver, StateSchema, UntrackedValue } from '@langchain/langgraph';
@@ -25,6 +24,7 @@ const PRIORITY_LEVELS = ['urgent', 'high', 'normal', 'low', 'archive'] as const;
 const EMAIL_CLASSES   = ['original', 'reply', 'newsletter', 'notification', 'system'] as const;
 
 const EmailState = new StateSchema({
+  rawEmail:          lastValue(z.string().default('')),
   emailPayload:      lastValue(z.record(z.any()).default(() => ({}))),
   clientId:          lastValue(z.string().default('')),
   clientConfig:      lastValue(z.any().optional()),
@@ -45,16 +45,15 @@ const EmailState = new StateSchema({
 
 const standardRetry = { maxAttempts: 3, initialInterval: 1000, backoffFactor: 2 };
 
-// TODO: implement real nodes
-const parseEmailNode          = async (s: any) => ({ phase: 'parse-email', parsedEmail: {}, emailClass: 'original' as const });
-const classifyPriorityNode    = async (s: any) => ({ phase: 'classify-priority', priority: 'normal' as const, priorityReason: '' });
-const extractActionItemsNode  = async (s: any) => ({ phase: 'extract-actions', actionItems: [], hasUrgentAction: false });
-const draftReplyNode          = async (s: any) => ({ phase: 'draft-reply', draftReply: '', replyConfidence: 0 });
-const routeToConnectorNode    = async (s: any) => ({ phase: 'route-connector', routing: {}, actionsTaken: [] });
+import { parseEmailNode }         from './nodes/parseEmail.js';
+import { classifyPriorityNode }   from './nodes/classifyPriority.js';
+import { extractActionItemsNode } from './nodes/extractActionItems.js';
+import { composeDraftReplyNode }  from './nodes/composeDraftReply.js';
+import { routeToConnectorNode }   from './nodes/routeToConnector.js';
 
 const shouldDraftReply = (s: any): string =>
   s.replyDraftEnabled && ['urgent', 'high'].includes(s.priority) && s.emailClass === 'original'
-    ? 'draftReply'
+    ? 'composeDraftReply'
     : 'routeToConnector';
 
 function assembleGraph(checkpointer?: MemorySaver) {
@@ -62,13 +61,13 @@ function assembleGraph(checkpointer?: MemorySaver) {
     .addNode('parseEmail',         parseEmailNode,         { retryPolicy: standardRetry })
     .addNode('classifyPriority',   classifyPriorityNode,   { retryPolicy: standardRetry })
     .addNode('extractActionItems', extractActionItemsNode, { retryPolicy: standardRetry })
-    .addNode('draftReply',         draftReplyNode,         { retryPolicy: standardRetry })
+    .addNode('composeDraftReply',  composeDraftReplyNode,  { retryPolicy: standardRetry })
     .addNode('routeToConnector',   routeToConnectorNode)
     .addEdge(START, 'parseEmail')
     .addEdge('parseEmail', 'classifyPriority')
     .addEdge('classifyPriority', 'extractActionItems')
-    .addConditionalEdges('extractActionItems', shouldDraftReply, ['draftReply', 'routeToConnector'])
-    .addEdge('draftReply', 'routeToConnector')
+    .addConditionalEdges('extractActionItems', shouldDraftReply, ['composeDraftReply', 'routeToConnector'])
+    .addEdge('composeDraftReply', 'routeToConnector')
     .addEdge('routeToConnector', END);
 
   return checkpointer ? builder.compile({ checkpointer }) : builder.compile();
